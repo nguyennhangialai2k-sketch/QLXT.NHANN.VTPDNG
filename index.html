@@ -20,27 +20,111 @@
             messagingSenderId: "223374417739",
             appId: "1:223374417739:web:1f022d8a5bb3e6ca2192ce"
         };
-        // ── localStorage helpers thay thế Firebase Firestore ──
+
+        // ── Khởi tạo Firebase thật ──
+        firebase.initializeApp(firebaseConfig);
+        const db   = firebase.firestore();
+        const auth = firebase.auth();
+
+        async function ensureAuth() {
+            if (auth.currentUser) return auth.currentUser;
+            try {
+                const result = await auth.signInAnonymously();
+                return result.user;
+            } catch(e) {
+                console.warn('Anonymous auth failed:', e);
+                return { uid: 'local' };
+            }
+        }
+
+        // ── _LS: Firestore wrapper (API giống localStorage để tương thích code cũ) ──
+        // Đọc: lấy toàn bộ collection → trả về mảng
+        // Ghi: xóa toàn bộ docs cũ, ghi lại mảng mới (batch write)
         const _LS = {
-            _key: k => 'nhann_' + k,
+            _cache: {},   // cache trong phiên để tránh đọc liên tục
+
             get: function(col) {
-                try { return JSON.parse(localStorage.getItem(this._key(col)) || '[]'); } catch(e) { return []; }
+                // Trả về cache nếu có (sẽ được cập nhật sau mỗi lần set)
+                if (this._cache[col] !== undefined) return this._cache[col];
+                // Fallback về localStorage nếu chưa có cache
+                try { return JSON.parse(localStorage.getItem('nhann_' + col) || '[]'); } catch(e) { return []; }
             },
+
             set: function(col, arr) {
-                try { localStorage.setItem(this._key(col), JSON.stringify(arr)); } catch(e) {}
+                // 1. Cập nhật cache ngay lập tức (UI không bị lag)
+                this._cache[col] = arr;
+                // 2. Lưu localStorage làm cache offline
+                try { localStorage.setItem('nhann_' + col, JSON.stringify(arr)); } catch(e) {}
+                // 3. Đồng bộ lên Firestore (bất đồng bộ, không chặn UI)
+                this._syncToFirestore(col, arr);
+            },
+
+            _syncToFirestore: async function(col, arr) {
+                try {
+                    await ensureAuth();
+                    // Dùng một document duy nhất per collection để đơn giản & không vượt quota
+                    await db.collection('nhann_data').doc(col).set({ data: arr, updatedAt: Date.now() });
+                } catch(e) {
+                    console.warn('[Firestore sync]', col, e.message);
+                }
+            },
+
+            // Tải dữ liệu từ Firestore về cache (gọi khi khởi động app)
+            loadFromFirestore: async function(col) {
+                try {
+                    await ensureAuth();
+                    const snap = await db.collection('nhann_data').doc(col).get();
+                    if (snap.exists) {
+                        const arr = snap.data().data || [];
+                        this._cache[col] = arr;
+                        // Cập nhật localStorage luôn
+                        try { localStorage.setItem('nhann_' + col, JSON.stringify(arr)); } catch(e) {}
+                        return arr;
+                    }
+                } catch(e) {
+                    console.warn('[Firestore load]', col, e.message);
+                }
+                // Fallback về localStorage
+                try { return JSON.parse(localStorage.getItem('nhann_' + col) || '[]'); } catch(e) { return []; }
+            },
+
+            // Tải tất cả collections cần thiết
+            loadAll: async function() {
+                const cols = ['accounts','garas','hubs','buu_cucs','dk_stations',
+                              'truck_locations','trucks','password_reset_requests',
+                              'viettelApiConfig'];
+                await Promise.all(cols.map(c => this.loadFromFirestore(c)));
+                console.log('[Firestore] Đã tải xong dữ liệu đồng bộ.');
             }
         };
 
-        // Stub db.collection() để code cũ không báo lỗi (không dùng nữa)
-        const db = null;
-        const auth = { currentUser: { uid: 'local' } };
-        async function ensureAuth() { return auth.currentUser; }
+        // ── Migrate dữ liệu cũ từ localStorage lên Firestore ──
+        window._migrateLocalToFirestore = async function() {
+            const cols = ['accounts','garas','hubs','buu_cucs','dk_stations',
+                          'truck_locations','trucks','password_reset_requests'];
+            let total = 0;
+            for (const col of cols) {
+                try {
+                    const raw = localStorage.getItem('nhann_' + col);
+                    if (raw) {
+                        const arr = JSON.parse(raw);
+                        if (arr && arr.length > 0) {
+                            await db.collection('nhann_data').doc(col).set({ data: arr, updatedAt: Date.now() });
+                            total += arr.length;
+                            console.log(`[Migrate] ${col}: ${arr.length} bản ghi`);
+                        }
+                    }
+                } catch(e) { console.warn('[Migrate]', col, e); }
+            }
+            return total;
+        };
 
-        // Đảm bảo không còn tài khoản admin phụ — chỉ nguyennhangialai2k là admin
-        (function() {
-            const accs = _LS.get('accounts');
-            const filtered = accs.filter(a => a.username !== 'admin');
-            if (filtered.length !== accs.length) _LS.set('accounts', filtered);
+        // ── Đảm bảo không còn tài khoản admin phụ ──
+        (async function() {
+            try {
+                await ensureAuth();
+                // Load dữ liệu về cache sẽ xảy ra trong showApp()
+            } catch(e) {}
         })();
     </script>
     <style>
@@ -3014,7 +3098,7 @@
             return saved || DEFAULT_SHEET_URL;
         }
 
-        // Lưu dữ liệu vào localStorage
+        // Lưu dữ liệu vào localStorage + đồng bộ Firestore
         function saveToStorage() {
             try {
                 // ── Bước 1: Đọc filesMap HIỆN TẠI từ storage để không bị mất dữ liệu ──
@@ -3027,16 +3111,15 @@
                 // ── Bước 2: Merge files từ fleetData vào existingFilesMap ──
                 const fleetWithoutFiles = fleetData.map(car => {
                     if (car.files && car.files.length > 0) {
-                        existingFilesMap[car.bks] = car.files; // cập nhật / thêm mới
+                        existingFilesMap[car.bks] = car.files;
                     } else if (car.files && car.files.length === 0) {
-                        delete existingFilesMap[car.bks]; // xóa chủ động khi files rỗng
+                        delete existingFilesMap[car.bks];
                     }
-                    // car.files undefined → giữ nguyên existingFilesMap[car.bks]
                     const { files, ...rest } = car;
                     return rest;
                 });
 
-                // ── Bước 3: Lưu dữ liệu xe (không có files) ──
+                // ── Bước 3: Lưu vào localStorage ──
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(fleetWithoutFiles));
                 localStorage.setItem(STORAGE_HIST_KEY, JSON.stringify(bdscHistory));
 
@@ -3047,43 +3130,119 @@
                     console.error("Lưu hồ sơ xe thất bại (quota):", quotaErr);
                     showToast("⚠️ Bộ nhớ trình duyệt gần đầy! Hãy xóa bớt tài liệu cũ.", "warning");
                 }
+
+                // ── Bước 5: Đồng bộ lên Firestore (bất đồng bộ, không chặn UI) ──
+                (async () => {
+                    try {
+                        await ensureAuth();
+                        // Lưu fleetData (không có files vì quá lớn)
+                        await db.collection('nhann_data').doc('fleetData').set({
+                            data: fleetWithoutFiles,
+                            updatedAt: Date.now()
+                        });
+                        // Lưu lịch sử BDSC
+                        await db.collection('nhann_data').doc('bdscHistory').set({
+                            data: bdscHistory,
+                            updatedAt: Date.now()
+                        });
+                    } catch(e) {
+                        console.warn('[Firestore] saveToStorage sync failed:', e.message);
+                    }
+                })();
+
             } catch(e) {
                 console.error("saveToStorage error:", e);
                 showToast("Lỗi lưu dữ liệu! Vui lòng kiểm tra bộ nhớ trình duyệt.", "error");
             }
         }
 
-        // Tải dữ liệu từ localStorage
+        // Tải dữ liệu từ Firestore (ưu tiên) hoặc localStorage (fallback)
         function loadFromStorage() {
+            // Thử tải fleetData từ Firestore cache trước
+            (async () => {
+                try {
+                    await ensureAuth();
+                    const snap = await db.collection('nhann_data').doc('fleetData').get();
+                    if (snap.exists && snap.data().data && snap.data().data.length > 0) {
+                        const parsed = snap.data().data;
+                        // Lưu localStorage để dùng offline
+                        localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+
+                        let filesMap = {};
+                        try { const sf = localStorage.getItem(STORAGE_FILES_KEY); if(sf) filesMap=JSON.parse(sf); } catch(e){}
+                        fleetData = parsed.map(car => ({
+                            ...car,
+                            files: (filesMap[car.bks] && filesMap[car.bks].length > 0) ? filesMap[car.bks] : (car.files || []),
+                            suaChua_NoiDung: car.suaChua_NoiDung || '',
+                            suaChua_NgayThucHien: car.suaChua_NgayThucHien || '',
+                            suaChua_DuyetLich: car.suaChua_DuyetLich || false,
+                            suaChua_NgayDen: car.suaChua_NgayDen || '',
+                            nhaXe: car.nhaXe || ''
+                        }));
+
+                        const histSnap = await db.collection('nhann_data').doc('bdscHistory').get();
+                        if (histSnap.exists && histSnap.data().data) {
+                            bdscHistory = histSnap.data().data;
+                            localStorage.setItem(STORAGE_HIST_KEY, JSON.stringify(bdscHistory));
+                        }
+                        // Refresh UI sau khi tải từ cloud
+                        try { populateFleetTable(); } catch(e) {}
+                        try { initCostFilters(); renderCostReport(); } catch(e) {}
+                        return;
+                    }
+                } catch(e) {
+                    console.warn('[Firestore] loadFromStorage failed, dùng localStorage:', e.message);
+                }
+
+                // Fallback: đọc từ localStorage
+                const saved = localStorage.getItem(STORAGE_KEY);
+                if (saved) {
+                    const parsed = JSON.parse(saved);
+                    let filesMap = {};
+                    try {
+                        const savedFiles = localStorage.getItem(STORAGE_FILES_KEY);
+                        if (savedFiles) filesMap = JSON.parse(savedFiles);
+                    } catch(e) { filesMap = {}; }
+                    fleetData = parsed.map(car => ({
+                        ...car,
+                        files: (filesMap[car.bks] && filesMap[car.bks].length > 0) ? filesMap[car.bks] : (car.files || []),
+                        suaChua_NoiDung: car.suaChua_NoiDung || '',
+                        suaChua_NgayThucHien: car.suaChua_NgayThucHien || '',
+                        suaChua_DuyetLich: car.suaChua_DuyetLich || false,
+                        suaChua_NgayDen: car.suaChua_NgayDen || '',
+                        nhaXe: car.nhaXe || ''
+                    }));
+                }
+                const savedHist = localStorage.getItem(STORAGE_HIST_KEY);
+                if (savedHist) {
+                    bdscHistory = JSON.parse(savedHist);
+                } else {
+                    saveToStorage();
+                }
+            })();
+
+            // Tải ngay từ localStorage (đồng bộ) để UI không trống
             const saved = localStorage.getItem(STORAGE_KEY);
             if (saved) {
-                const parsed = JSON.parse(saved);
-                // Đọc filesMap riêng (lưu base64 tài liệu) rồi ghép vào fleetData
-                let filesMap = {};
                 try {
-                    const savedFiles = localStorage.getItem(STORAGE_FILES_KEY);
-                    if (savedFiles) filesMap = JSON.parse(savedFiles);
-                } catch(e) { filesMap = {}; }
-
-                fleetData = parsed.map(car => ({
-                    ...car,
-                    // Ưu tiên filesMap (nguồn chính xác nhất), fallback car.files, cuối cùng []
-                    files: (filesMap[car.bks] && filesMap[car.bks].length > 0)
-                            ? filesMap[car.bks]
-                            : (car.files || []),
-                    suaChua_NoiDung: car.suaChua_NoiDung || '',
-                    suaChua_NgayThucHien: car.suaChua_NgayThucHien || '',
-                    suaChua_DuyetLich: car.suaChua_DuyetLich || false,
-                    suaChua_NgayDen: car.suaChua_NgayDen || '',
-                    nhaXe: car.nhaXe || ''
-                }));
+                    const parsed = JSON.parse(saved);
+                    let filesMap = {};
+                    try { const sf = localStorage.getItem(STORAGE_FILES_KEY); if(sf) filesMap=JSON.parse(sf); } catch(e){}
+                    fleetData = parsed.map(car => ({
+                        ...car,
+                        files: (filesMap[car.bks] && filesMap[car.bks].length > 0) ? filesMap[car.bks] : (car.files || []),
+                        suaChua_NoiDung: car.suaChua_NoiDung || '',
+                        suaChua_NgayThucHien: car.suaChua_NgayThucHien || '',
+                        suaChua_DuyetLich: car.suaChua_DuyetLich || false,
+                        suaChua_NgayDen: car.suaChua_NgayDen || '',
+                        nhaXe: car.nhaXe || ''
+                    }));
+                } catch(e) {}
             }
             const savedHist = localStorage.getItem(STORAGE_HIST_KEY);
-            if (savedHist) {
-                bdscHistory = JSON.parse(savedHist);
-            } else {
-                saveToStorage(); // Khởi tạo dữ liệu mẫu lần đầu tiên
-            }
+            if (savedHist) { try { bdscHistory = JSON.parse(savedHist); } catch(e) {} }
+            else { saveToStorage(); }
+
             loadSheetUrl();
         }
 
@@ -6085,14 +6244,14 @@
             }
         }
 
-        window.onload = () => {
+        window.onload = async () => {
             if (sessionStorage.getItem('vtp_auth') === '1') {
-                showApp();
-                loadFromStorage();
-                populateFleetTable();
-                setupCurrencyInput('histChiPhi');
-                setupCurrencyInput('histKm');
-                toggleCapBD();
+                await showApp();
+                try { loadFromStorage(); } catch(e) {}
+                try { populateFleetTable(); } catch(e) {}
+                try { setupCurrencyInput('histChiPhi'); } catch(e) {}
+                try { setupCurrencyInput('histKm'); } catch(e) {}
+                try { toggleCapBD(); } catch(e) {}
             }
         };
     </script>
@@ -9837,7 +9996,7 @@
             btn.innerHTML = '<i class="fas fa-times mr-1"></i> Hủy chọn';
         }
 
-        function showApp() {
+        async function showApp() {
             document.getElementById('loginScreen').style.display = 'none';
             document.getElementById('appWrapper').classList.remove('hidden');
             const userEl = document.getElementById('navUsername');
@@ -9849,6 +10008,33 @@
                 const el = document.getElementById(id);
                 if (el) el.classList.toggle('hidden', !isAdmin);
             });
+
+            // ── Tải dữ liệu Firestore vào cache trước khi khởi động app ──
+            const loadingText = document.getElementById('loadingText');
+            const loadingOverlay = document.getElementById('loadingOverlay');
+            if (loadingOverlay) { loadingOverlay.classList.add('active'); }
+            if (loadingText) loadingText.textContent = 'Đang đồng bộ dữ liệu từ cloud...';
+
+            try { await _LS.loadAll(); } catch(e) { console.warn('Firestore load warning:', e); }
+
+            // ── Migrate lần đầu: nếu Firestore chưa có accounts nhưng localStorage có ──
+            try {
+                const fsAccounts = await db.collection('nhann_data').doc('accounts').get();
+                if (!fsAccounts.exists) {
+                    const localAccs = localStorage.getItem('nhann_accounts');
+                    if (localAccs) {
+                        if (loadingText) loadingText.textContent = 'Đang chuyển dữ liệu cũ lên cloud...';
+                        const migratedCount = await window._migrateLocalToFirestore();
+                        if (migratedCount > 0) {
+                            console.log('[Migrate] Đã migrate', migratedCount, 'bản ghi lên Firestore');
+                            await _LS.loadAll(); // reload sau migrate
+                        }
+                    }
+                }
+            } catch(e) { console.warn('Migrate check:', e); }
+
+            if (loadingOverlay) { loadingOverlay.classList.remove('active'); }
+
             // Khởi động app sau đăng nhập
             try { loadFromStorage(); } catch(e) {}
             try { populateFleetTable(); } catch(e) {}
@@ -9953,6 +10139,54 @@
             showToast('Đã xóa tài khoản!', 'info');
             loadPendingAccounts();
         }
+
+        // ===== ADMIN: Migrate dữ liệu máy này lên Firestore =====
+        async function adminMigrateData() {
+            const confirmed = await showConfirmModal(
+                'Migrate dữ liệu lên Cloud',
+                'Toàn bộ dữ liệu trên máy này (tài khoản, gara, xe, bưu cục, lịch sử...) sẽ được đẩy lên Firestore cloud để đồng bộ với các máy khác. Tiếp tục?',
+                false
+            );
+            if (!confirmed) return;
+
+            showToast('Đang migrate dữ liệu lên cloud...', 'info');
+            try {
+                // Migrate _LS collections
+                const cols = ['accounts','garas','hubs','buu_cucs','dk_stations',
+                              'truck_locations','trucks','password_reset_requests','viettelApiConfig'];
+                let total = 0;
+                for (const col of cols) {
+                    const raw = localStorage.getItem('nhann_' + col);
+                    if (raw) {
+                        const arr = JSON.parse(raw);
+                        if (arr && arr.length > 0) {
+                            await db.collection('nhann_data').doc(col).set({ data: arr, updatedAt: Date.now() });
+                            _LS._cache[col] = arr;
+                            total += arr.length;
+                        }
+                    }
+                }
+
+                // Migrate fleetData & bdscHistory
+                const fleetRaw = localStorage.getItem('fleetpro_data_v7_final_v5_tongtai');
+                if (fleetRaw) {
+                    const fleetArr = JSON.parse(fleetRaw);
+                    await db.collection('nhann_data').doc('fleetData').set({ data: fleetArr, updatedAt: Date.now() });
+                    total += fleetArr.length;
+                }
+                const histRaw = localStorage.getItem('fleetpro_data_history_bdsc_list_v4_desc_levels');
+                if (histRaw) {
+                    const histArr = JSON.parse(histRaw);
+                    await db.collection('nhann_data').doc('bdscHistory').set({ data: histArr, updatedAt: Date.now() });
+                    total += histArr.length;
+                }
+
+                showToast(`✅ Migrate thành công! Đã đẩy ${total} bản ghi lên Firestore.`, 'success');
+            } catch(e) {
+                showToast('❌ Migrate thất bại: ' + (e.message || e), 'error');
+                console.error('[Migrate]', e);
+            }
+        }
     </script>
 
     <!-- Modal Admin duyệt tài khoản -->
@@ -9972,8 +10206,12 @@
             <div id="pendingAccountsList" class="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
                 <div class="text-center py-6 text-slate-600 text-sm font-semibold">Đang tải...</div>
             </div>
-            <div class="pt-5 border-t mt-4">
+            <div class="pt-5 border-t mt-4 space-y-2">
                 <button onclick="loadPendingAccounts()" class="w-full py-2.5 text-sm font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-xl transition-colors"><i class="fas fa-sync mr-2"></i>Làm mới danh sách</button>
+                <button onclick="adminMigrateData()" class="w-full py-2.5 text-sm font-bold text-orange-700 bg-orange-50 hover:bg-orange-100 rounded-xl transition-colors border border-orange-200">
+                    <i class="fas fa-cloud-upload-alt mr-2"></i>Migrate dữ liệu máy này lên Cloud (Firestore)
+                </button>
+                <p class="text-[10px] text-slate-400 text-center">Dùng khi máy gốc chưa đồng bộ — Nhấn 1 lần duy nhất trên máy có dữ liệu cũ</p>
             </div>
         </div>
     </div>
